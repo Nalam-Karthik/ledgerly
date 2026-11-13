@@ -1,0 +1,114 @@
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: postgresql+asyncpg://ledgerly:ledgerly@postgres:5432/ledgerly
+    REDIS_URL: redis://redis:6379/0
+    KAFKA_BOOTSTRAP: redpanda:9092
+    JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789}
+    ADMIN_EMAILS: '["admin@ledgerly.dev"]'
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledgerly
+      POSTGRES_PASSWORD: ledgerly
+      POSTGRES_DB: ledgerly
+    command: ["postgres", "-c", "max_connections=200"]
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledgerly"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.10
+    restart: unless-stopped
+    command:
+      - redpanda start --mode dev-container --smp 1 --memory 512M
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 3s
+      retries: 40
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    command: ["sh", "-c", "rm -rf /tmp/prom && mkdir -p /tmp/prom && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --no-access-log"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ledgerly:ledgerly@postgres:5432/ledgerly
+      REDIS_URL: redis://redis:6379/0
+      KAFKA_BOOTSTRAP: redpanda:9092
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789}
+      ADMIN_EMAILS: '["admin@ledgerly.dev"]'
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prom
+      DB_POOL_SIZE: "10"
+    ports: ["${API_PORT:-8000}:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz')"]
+      interval: 5s
+      retries: 20
+
+  outbox-relay:
+    <<: *app
+    command: ["python", "-m", "workers.outbox_relay"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redpanda: { condition: service_healthy }
+
+  webhook-dispatcher:
+    <<: *app
+    command: ["python", "-m", "workers.webhook_dispatcher"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redpanda: { condition: service_healthy }
+
+  webhook-sink:
+    <<: *app
+    command: ["uvicorn", "workers.webhook_sink:app", "--host", "0.0.0.0", "--port", "9000"]
+    environment:
+      SINK_FAIL_RATE: ${SINK_FAIL_RATE:-0.2}
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    volumes: [./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+
+volumes:
+  pgdata:
